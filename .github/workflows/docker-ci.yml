@@ -23,6 +23,21 @@ on:
         type: string
         required: false
         default: dev
+      gitops_repo:
+        type: string
+        required: false
+        default: ""
+      gitops_branch:
+        type: string
+        required: false
+        default: dev
+      gitops_env:
+        type: string
+        required: false
+        default: dev
+    secrets:
+      gitops_token:
+        required: false
 
 permissions:
   contents: read
@@ -97,3 +112,59 @@ jobs:
           IMAGE_URI="${{ steps.login-ecr.outputs.registry }}/${{ inputs.ecr_prefix }}/${{ matrix.service.name }}:${{ inputs.tag_prefix }}-${{ steps.meta.outputs.short_sha }}"
           docker tag "local-scan/${{ matrix.service.name }}:latest" "$IMAGE_URI"
           docker push "$IMAGE_URI"
+
+  update-gitops:
+    needs: build-scan-push
+    if: ${{ inputs.push_images && inputs.gitops_repo != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check GitOps token availability
+        id: token-check
+        env:
+          GITOPS_TOKEN: ${{ secrets.gitops_token }}
+        run: |
+          if [ -z "$GITOPS_TOKEN" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping GitOps update because gitops_token secret is not configured."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout GitOps repository
+        if: steps.token-check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.gitops_repo }}
+          ref: ${{ inputs.gitops_branch }}
+          token: ${{ secrets.gitops_token }}
+          path: gitops
+
+      - name: Update Helm image tags
+        if: steps.token-check.outputs.enabled == 'true'
+        env:
+          SERVICES_JSON: ${{ inputs.services_json }}
+          GITOPS_ENV: ${{ inputs.gitops_env }}
+          IMAGE_TAG: "${{ inputs.tag_prefix }}-${{ github.sha }}"
+        run: |
+          SHORT_TAG="${{ inputs.tag_prefix }}-$(echo "${GITHUB_SHA}" | cut -c1-7)"
+          cd gitops
+          for vf in $(echo "$SERVICES_JSON" | jq -r '.[].values_file // empty'); do
+            FILE="values/${GITOPS_ENV}/${vf}.yaml"
+            if [ -f "$FILE" ]; then
+              awk -v new_tag="$SHORT_TAG" '
+                /^image:/ { in_img=1; print; next }
+                in_img && /^[[:space:]]+tag:/ { sub(/tag:.*/, "tag: " new_tag); in_img=0 }
+                in_img && /^[^[:space:]]/ { in_img=0 }
+                { print }
+              ' "$FILE" > "${FILE}.tmp" && mv "${FILE}.tmp" "$FILE"
+            fi
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet; then
+            git add "values/${GITOPS_ENV}/"
+            git commit -m "chore(gitops): update ${GITOPS_ENV} image tags to ${SHORT_TAG}"
+            git push origin "HEAD:${{ inputs.gitops_branch }}"
+          else
+            echo "No tag changes to commit."
+          fi
