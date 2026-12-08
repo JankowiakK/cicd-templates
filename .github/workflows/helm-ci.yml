@@ -52,7 +52,7 @@ jobs:
           echo "Validating monitoring-dashboard"
           helm template monitoring-dashboard charts/monitoring-dashboard --namespace monitoring | kubeconform -strict -summary
 
-      - name: Validate Argo CD manifests
+      - name: Validate Argo CD and external values manifests
         run: |
-          ruby -ryaml -e 'Dir.glob("argocd/**/*.yaml").each { |f| YAML.load_stream(File.read(f)) }'
+          ruby -ryaml -e 'Dir.glob("{argocd,external-values}/**/*.yaml").each { |f| YAML.load_stream(File.read(f)) }'
           kubeconform -ignore-missing-schemas -summary argocd/
