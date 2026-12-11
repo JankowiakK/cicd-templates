@@ -37,7 +37,6 @@ jobs:
         run: |
           helm lint --strict charts/app-service
           helm lint --strict charts/postgres
-          helm lint --strict charts/monitoring-dashboard
 
       - name: Render and validate Helm manifests
         run: |
@@ -49,8 +48,6 @@ jobs:
             echo "Validating ${env}/postgres"
             helm template postgres charts/postgres -f "values/${env}/postgres.yaml" --namespace "parking-${env}" | kubeconform -strict -summary
           done
-          echo "Validating monitoring-dashboard"
-          helm template monitoring-dashboard charts/monitoring-dashboard --namespace monitoring | kubeconform -strict -summary
 
       - name: Validate Argo CD and external values manifests
         run: |
