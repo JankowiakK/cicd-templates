@@ -1,0 +1,99 @@
+name: Reusable Docker CI
+
+on:
+  workflow_call:
+    inputs:
+      aws_region:
+        type: string
+        required: true
+      aws_role_arn:
+        type: string
+        required: true
+      ecr_prefix:
+        type: string
+        required: true
+      services_json:
+        type: string
+        required: true
+      push_images:
+        type: boolean
+        required: false
+        default: false
+      tag_prefix:
+        type: string
+        required: false
+        default: dev
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scan
+        run: docker run --rm -v "${{ github.workspace }}:/repo" ghcr.io/gitleaks/gitleaks:v8.24.2 git /repo --verbose --redact
+
+  build-scan-push:
+    needs: secret-scan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJson(inputs.services_json) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute short commit SHA
+        id: meta
+        run: echo "short_sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build image for vulnerability scan
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.service.context }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: local-scan/${{ matrix.service.name }}:latest
+          cache-from: type=gha,scope=${{ matrix.service.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service.name }}
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: local-scan/${{ matrix.service.name }}:latest
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Configure AWS credentials via OIDC
+        if: ${{ inputs.push_images }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Log in to Amazon ECR
+        if: ${{ inputs.push_images }}
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Tag and push image to Amazon ECR
+        if: ${{ inputs.push_images }}
+        run: |
+          IMAGE_URI="${{ steps.login-ecr.outputs.registry }}/${{ inputs.ecr_prefix }}/${{ matrix.service.name }}:${{ inputs.tag_prefix }}-${{ steps.meta.outputs.short_sha }}"
+          docker tag "local-scan/${{ matrix.service.name }}:latest" "$IMAGE_URI"
+          docker push "$IMAGE_URI"

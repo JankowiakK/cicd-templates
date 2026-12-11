@@ -1,0 +1,59 @@
+name: Reusable Terraform CI
+
+on:
+  workflow_call:
+    inputs:
+      environments_json:
+        type: string
+        required: false
+        default: '["environments/foundation","environments/dev"]'
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scan
+        run: docker run --rm -v "${{ github.workspace }}:/repo" ghcr.io/gitleaks/gitleaks:v8.24.2 git /repo --verbose --redact
+
+  terraform-validate:
+    needs: secret-scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.16.6
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive
+
+      - name: Validate Terraform environments
+        env:
+          ENVS_JSON: ${{ inputs.environments_json }}
+        run: |
+          for env in $(echo "$ENVS_JSON" | jq -r '.[]'); do
+            echo "Validating $env"
+            terraform -chdir="$env" init -backend=false
+            terraform -chdir="$env" validate
+          done
+
+      - name: Scan IaC with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: .
+          format: table
+          exit-code: '0'
+          severity: CRITICAL,HIGH

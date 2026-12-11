@@ -1,0 +1,55 @@
+name: Reusable Helm and GitOps CI
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scan
+        run: docker run --rm -v "${{ github.workspace }}:/repo" ghcr.io/gitleaks/gitleaks:v8.24.2 git /repo --verbose --redact
+
+  helm-validate:
+    needs: secret-scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Install kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | sudo tar xz -C /usr/local/bin kubeconform
+          kubeconform -v
+
+      - name: Lint Helm charts
+        run: |
+          helm lint --strict charts/app-service
+          helm lint --strict charts/postgres
+
+      - name: Render and validate Helm manifests
+        run: |
+          for env in dev prod; do
+            for svc in frontend reservation authentication notification; do
+              echo "Validating ${env}/${svc}"
+              helm template "$svc" charts/app-service -f "values/${env}/${svc}.yaml" --namespace "parking-${env}" | kubeconform -strict -summary
+            done
+            echo "Validating ${env}/postgres"
+            helm template postgres charts/postgres -f "values/${env}/postgres.yaml" --namespace "parking-${env}" | kubeconform -strict -summary
+          done
+
+      - name: Validate Argo CD and external values manifests
+        run: |
+          ruby -ryaml -e 'Dir.glob("{argocd,external-values}/**/*.yaml").each { |f| YAML.load_stream(File.read(f)) }'
+          kubeconform -ignore-missing-schemas -summary argocd/
